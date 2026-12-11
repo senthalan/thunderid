@@ -1,0 +1,161 @@
+# Tells the security team in Google Chat about private vulnerability reports, across every
+# repository of the organization that owns this repository, so a report never waits unseen in the
+# Security tab. In a repository owned by a personal account, such as a fork, it reads that
+# repository's reports only.
+#
+# GitHub notifies security managers once per report, through each person's own notification
+# settings, and Actions cannot trigger on a new report. So this workflow polls instead:
+#
+#   hourly  posts reports that arrived since the previous run
+#   daily   posts every report still in triage, oldest first, and flags those past the
+#           acknowledgement window in SECURITY.md (2 business days)
+#
+# The daily list repeats until each report leaves triage, so a delayed or skipped hourly run
+# cannot hide one. The hourly window overlaps the previous run a little, so a delayed run may post
+# a report twice rather than not at all.
+#
+# Messages carry only the advisory ID, repository, severity and age, never the title: a title
+# describes the vulnerability, and the advisory link opens only for people who can already see it.
+#
+# Secrets:
+#   SECURITY_ADVISORY_READ_TOKEN  a GitHub App or fine-grained token with read access to
+#                                 repository security advisories on every repository it reads
+#   SECURITY_CHAT_WEBHOOK         incoming webhook of a Google Chat space for the security team only
+#
+# Scheduled runs happen only in thunder-id/thunderid. A fork can run it by hand to test.
+
+name: "🔐 Security Advisory Notification"
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+    # 9:00 AM IST/SLST (3:30 AM UTC), Monday to Friday
+    - cron: '30 3 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'new: reports from the last lookback_hours. digest: every report still in triage.'
+        type: choice
+        options:
+          - new
+          - digest
+        default: digest
+      lookback_hours:
+        description: 'For mode new: how far back to look, in hours.'
+        type: number
+        default: 1
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.repository == 'thunder-id/thunderid' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Google Chat about vulnerability reports
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DIGEST_CRON: '30 3 * * 1-5'
+          ACK_BUSINESS_DAYS: '2'
+          CHAT_WEBHOOK: ${{ secrets.SECURITY_CHAT_WEBHOOK }}
+          MODE: ${{ inputs.mode }}
+          LOOKBACK_HOURS: ${{ inputs.lookback_hours }}
+        with:
+          github-token: ${{ secrets.SECURITY_ADVISORY_READ_TOKEN }}
+          script: |
+            const { DIGEST_CRON, ACK_BUSINESS_DAYS, CHAT_WEBHOOK, MODE, LOOKBACK_HOURS } = process.env;
+            // Google Chat rejects text messages longer than 4,096 characters.
+            const CHAT_TEXT_LIMIT = 4000;
+
+            if (!CHAT_WEBHOOK) {
+              core.setFailed('SECURITY_CHAT_WEBHOOK is not set.');
+              return;
+            }
+
+            const mode = context.eventName === 'schedule'
+              ? (context.payload.schedule === DIGEST_CRON ? 'digest' : 'new')
+              : MODE;
+            const now = new Date();
+
+            const { data: owner } = await github.rest.users.getByUsername({ username: context.repo.owner });
+            const reports = owner.type === 'Organization'
+              ? await github.paginate('GET /orgs/{org}/security-advisories', {
+                  org: owner.login,
+                  state: 'triage',
+                  per_page: 100,
+                })
+              : await github.paginate('GET /repos/{owner}/{repo}/security-advisories', {
+                  ...context.repo,
+                  state: 'triage',
+                  per_page: 100,
+                });
+            reports.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+
+            const businessDaysSince = (from) => {
+              const day = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+              let count = 0;
+              for (day.setUTCDate(day.getUTCDate() + 1); day <= now; day.setUTCDate(day.getUTCDate() + 1)) {
+                const weekday = day.getUTCDay();
+                if (weekday !== 0 && weekday !== 6) count++;
+              }
+              return count;
+            };
+
+            const describe = (report) => {
+              const created = new Date(report.created_at);
+              const repo = report.html_url.split('/')[4];
+              const severity = report.severity || 'unrated';
+              const days = Math.floor((now - created) / 86400000);
+              const overdue = businessDaysSince(created) > Number(ACK_BUSINESS_DAYS);
+              const waiting = days === 0 ? 'reported today' : `waiting ${days} day${days === 1 ? '' : 's'}`;
+              return {
+                overdue,
+                line: `• ${overdue ? '⚠️ ' : ''}<${report.html_url}|${report.ghsa_id}> · ${repo} · ${severity} · ${waiting}`,
+              };
+            };
+
+            let header;
+            let items;
+            if (mode === 'digest') {
+              items = reports.map(describe);
+              const overdueCount = items.filter((item) => item.overdue).length;
+              header = `*Vulnerability reports awaiting triage: ${items.length}*`;
+              if (overdueCount > 0) {
+                header += `\n⚠️ ${overdueCount} past the ${ACK_BUSINESS_DAYS} business day acknowledgement window`;
+              }
+            } else {
+              // The extra 10 minutes overlap the previous hourly run, which GitHub may start late.
+              const lookbackMs = (Number(LOOKBACK_HOURS || 1) * 60 + 10) * 60000;
+              items = reports
+                .filter((report) => now - new Date(report.created_at) <= lookbackMs)
+                .map(describe);
+              header = `*New private vulnerability report${items.length === 1 ? '' : 's'}: ${items.length}*`;
+            }
+
+            if (items.length === 0) {
+              core.info(`No reports to post for mode ${mode}.`);
+              return;
+            }
+
+            const lines = [header];
+            let length = header.length;
+            for (const [index, item] of items.entries()) {
+              const remaining = items.length - index;
+              if (length + item.line.length + 1 > CHAT_TEXT_LIMIT - 40) {
+                lines.push(`…and ${remaining} more in the Security tab of each repository`);
+                break;
+              }
+              lines.push(item.line);
+              length += item.line.length + 1;
+            }
+
+            const response = await fetch(CHAT_WEBHOOK, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+              body: JSON.stringify({ text: lines.join('\n') }),
+            });
+            if (!response.ok) {
+              core.setFailed(`Google Chat returned ${response.status}: ${await response.text()}`);
+              return;
+            }
+            core.info(`Posted ${items.length} report(s) for mode ${mode}.`);
