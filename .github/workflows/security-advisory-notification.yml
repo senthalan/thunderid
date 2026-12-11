@@ -1,0 +1,249 @@
+# Tells the security team in Google Chat about private vulnerability reports, and reminds it of
+# advisories that break, or are about to break, the disclosure timelines in SECURITY.md. It reads
+# every repository of the organization that owns this repository. In a repository owned by a
+# personal account, such as a fork, it reads that repository's advisories only.
+#
+# GitHub notifies security managers once per report, through each person's own notification
+# settings, and Actions cannot trigger on a new report. So this workflow polls instead:
+#
+#   hourly  posts reports that arrived since the previous run
+#   daily   posts a policy check, one section per rule of the LF Decentralized Trust policy:
+#             acknowledge   a report still in triage after 2 business days
+#             fix           an open advisory within 14 days of, or past, the 90 day embargo
+#             CVE           a draft that names affected versions but has no CVE ID, or an
+#                           advisory published in the last 30 days without one
+#             publish       a draft whose fix shipped more than 48 hours ago
+#
+# The policy check repeats every weekday until the advisory is dealt with, so a delayed or skipped
+# hourly run cannot hide a report. The hourly window overlaps the previous run a little, so a
+# delayed run may post a report twice rather than not at all.
+#
+# A fix counts as shipped when the first patched version an advisory names is released: on npm for
+# npm packages, and otherwise as a GitHub release tagged v<version>, in the module's repository for
+# Go modules on GitHub and in the advisory's repository for anything else. GitHub does not say
+# whether a CVE was requested, only whether one was assigned, so a draft waiting on its requested
+# CVE is listed until the ID arrives. The CVE check on published advisories stops after 30 days,
+# so an advisory published long ago without a CVE does not repeat forever.
+#
+# Messages carry only the advisory ID, repository, severity and timing, never the title: a title
+# describes the vulnerability, and the advisory link opens only for people who can already see it.
+#
+# Secrets:
+#   SECURITY_ADVISORY_READ_TOKEN  a GitHub App or fine-grained token with read access to
+#                                 repository security advisories on every repository it reads
+#   SECURITY_CHAT_WEBHOOK         incoming webhook of a Google Chat space for the security team only
+#
+# Scheduled runs happen only in thunder-id/thunderid. A fork can run it by hand to test.
+
+name: "🔐 Security Advisory Notification"
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+    # 9:00 AM IST/SLST (3:30 AM UTC), Monday to Friday
+    - cron: '30 3 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'new: reports from the last lookback_hours. policy: the disclosure timeline check.'
+        type: choice
+        options:
+          - new
+          - policy
+        default: policy
+      lookback_hours:
+        description: 'For mode new: how far back to look, in hours.'
+        type: number
+        default: 1
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.repository == 'thunder-id/thunderid' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Google Chat about vulnerability reports
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          POLICY_CRON: '30 3 * * 1-5'
+          CHAT_WEBHOOK: ${{ secrets.SECURITY_CHAT_WEBHOOK }}
+          MODE: ${{ inputs.mode }}
+          LOOKBACK_HOURS: ${{ inputs.lookback_hours }}
+        with:
+          github-token: ${{ secrets.SECURITY_ADVISORY_READ_TOKEN }}
+          script: |
+            const { POLICY_CRON, CHAT_WEBHOOK, MODE, LOOKBACK_HOURS } = process.env;
+            const ACK_BUSINESS_DAYS = 2;
+            const EMBARGO_DAYS = 90;
+            const EMBARGO_WARNING_DAYS = 14;
+            const PUBLISH_HOURS = 48;
+            const PUBLISHED_CVE_CHECK_DAYS = 30;
+            // Google Chat rejects text messages longer than 4,096 characters, so a long check is
+            // split across several messages.
+            const CHAT_TEXT_LIMIT = 4000;
+            const DAY_MS = 86400000;
+
+            if (!CHAT_WEBHOOK) {
+              core.setFailed('SECURITY_CHAT_WEBHOOK is not set.');
+              return;
+            }
+
+            const mode = context.eventName === 'schedule'
+              ? (context.payload.schedule === POLICY_CRON ? 'policy' : 'new')
+              : MODE;
+            const now = new Date();
+
+            const { data: owner } = await github.rest.users.getByUsername({ username: context.repo.owner });
+            const advisories = owner.type === 'Organization'
+              ? await github.paginate('GET /orgs/{org}/security-advisories', { org: owner.login, per_page: 100 })
+              : await github.paginate('GET /repos/{owner}/{repo}/security-advisories', { ...context.repo, per_page: 100 });
+            advisories.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+
+            const daysSince = (date) => Math.floor((now - new Date(date)) / DAY_MS);
+            const ago = (date) => {
+              const days = daysSince(date);
+              return days === 0 ? 'today' : `${days} day${days === 1 ? '' : 's'} ago`;
+            };
+            const businessDaysSince = (date) => {
+              const from = new Date(date);
+              const day = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+              let count = 0;
+              for (day.setUTCDate(day.getUTCDate() + 1); day <= now; day.setUTCDate(day.getUTCDate() + 1)) {
+                const weekday = day.getUTCDay();
+                if (weekday !== 0 && weekday !== 6) count++;
+              }
+              return count;
+            };
+            const repoOf = (advisory) => advisory.html_url.split('/').slice(3, 5);
+            const line = (advisory, detail) =>
+              `• <${advisory.html_url}|${advisory.ghsa_id}> · ${repoOf(advisory)[1]} · ${advisory.severity || 'unrated'} · ${detail}`;
+
+            const releases = new Map();
+            const lookUpRelease = async (advisory, ecosystem, name, version) => {
+              if (ecosystem === 'npm') {
+                const response = await fetch(`https://registry.npmjs.org/${name.replace('/', '%2f')}`);
+                if (!response.ok) return null;
+                const published = (await response.json()).time?.[version];
+                return published ? new Date(published) : null;
+              }
+              const module = ecosystem === 'go' ? /^github\.com\/([^/]+)\/([^/]+)/.exec(name) : null;
+              const [releaseOwner, releaseRepo] = module ? [module[1], module[2]] : repoOf(advisory);
+              try {
+                const { data } = await github.rest.repos.getReleaseByTag({
+                  owner: releaseOwner,
+                  repo: releaseRepo,
+                  tag: `v${version}`,
+                });
+                return data.published_at ? new Date(data.published_at) : null;
+              } catch (error) {
+                if (error.status === 404) return null;
+                throw error;
+              }
+            };
+            const firstFixRelease = async (advisory) => {
+              let first = null;
+              for (const { package: pkg, patched_versions: patched } of advisory.vulnerabilities || []) {
+                const version = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(patched || '')?.[0];
+                if (!version || !pkg?.name) continue;
+                const key = `${pkg.ecosystem}:${pkg.name}@${version}`;
+                if (!releases.has(key)) releases.set(key, lookUpRelease(advisory, pkg.ecosystem, pkg.name, version));
+                const date = await releases.get(key);
+                if (date && (!first || date < first.date)) first = { version, date };
+              }
+              return first;
+            };
+
+            let header;
+            const sections = [];
+            if (mode === 'policy') {
+              const open = advisories.filter((advisory) => ['triage', 'draft'].includes(advisory.state));
+
+              sections.push({
+                title: `Acknowledge within ${ACK_BUSINESS_DAYS} business days`,
+                lines: advisories
+                  .filter((advisory) => advisory.state === 'triage'
+                    && businessDaysSince(advisory.created_at) > ACK_BUSINESS_DAYS)
+                  .map((advisory) => line(advisory, `reported ${ago(advisory.created_at)}, still in triage`)),
+              });
+
+              sections.push({
+                title: `Fix and release within ${EMBARGO_DAYS} days`,
+                lines: open
+                  .filter((advisory) => daysSince(advisory.created_at) >= EMBARGO_DAYS - EMBARGO_WARNING_DAYS)
+                  .map((advisory) => {
+                    const left = EMBARGO_DAYS - daysSince(advisory.created_at);
+                    return line(advisory, left < 0
+                      ? `${-left} days past the embargo`
+                      : `${left} days left of the embargo`);
+                  }),
+              });
+
+              sections.push({
+                title: 'Request a CVE',
+                lines: [
+                  ...advisories
+                    .filter((advisory) => advisory.state === 'draft' && !advisory.cve_id
+                      && (advisory.vulnerabilities || []).some((v) => v.vulnerable_version_range))
+                    .map((advisory) => line(advisory, 'draft with affected versions and no CVE ID')),
+                  ...advisories
+                    .filter((advisory) => advisory.state === 'published' && !advisory.cve_id
+                      && daysSince(advisory.published_at) <= PUBLISHED_CVE_CHECK_DAYS)
+                    .map((advisory) => line(advisory, `published ${ago(advisory.published_at)} without a CVE ID`)),
+                ],
+              });
+
+              const unpublished = [];
+              for (const advisory of open) {
+                const fix = await firstFixRelease(advisory);
+                if (fix && now - fix.date > PUBLISH_HOURS * 3600000) {
+                  unpublished.push(line(advisory, `fix ${fix.version} released ${ago(fix.date)}, advisory still ${advisory.state}`));
+                }
+              }
+              sections.push({ title: `Publish within ${PUBLISH_HOURS} hours of the fix release`, lines: unpublished });
+
+              const findings = sections.reduce((total, section) => total + section.lines.length, 0);
+              header = `🚨 *Security advisory policy check: ${findings} finding${findings === 1 ? '' : 's'}*`;
+            } else {
+              // The extra 10 minutes overlap the previous hourly run, which GitHub may start late.
+              const lookbackMs = (Number(LOOKBACK_HOURS || 1) * 60 + 10) * 60000;
+              const reports = advisories
+                .filter((advisory) => advisory.state === 'triage' && now - new Date(advisory.created_at) <= lookbackMs)
+                .map((advisory) => line(advisory, `reported ${ago(advisory.created_at)}`));
+              header = `*New private vulnerability report${reports.length === 1 ? '' : 's'}: ${reports.length}*`;
+              sections.push({ lines: reports });
+            }
+
+            const body = sections
+              .filter((section) => section.lines.length > 0)
+              .flatMap((section) => section.title
+                ? [`\n*${section.title}* (${section.lines.length})`, ...section.lines]
+                : section.lines);
+            if (body.length === 0) {
+              core.info(`Nothing to post for mode ${mode}.`);
+              return;
+            }
+
+            const messages = [[header]];
+            let length = header.length;
+            for (const text of body) {
+              if (length + text.length + 1 > CHAT_TEXT_LIMIT) {
+                messages.push([]);
+                length = 0;
+              }
+              messages.at(-1).push(text);
+              length += text.length + 1;
+            }
+
+            for (const message of messages) {
+              const response = await fetch(CHAT_WEBHOOK, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+                body: JSON.stringify({ text: message.join('\n').trim() }),
+              });
+              if (!response.ok) {
+                core.setFailed(`Google Chat returned ${response.status}: ${await response.text()}`);
+                return;
+              }
+            }
+            core.info(`Posted the ${mode} check in ${messages.length} message(s).`);
